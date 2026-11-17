@@ -159,7 +159,7 @@ const limitMsg = () => `Strava limita las peticiones: sigo a las ${new Date(limi
 
 function compact(x) {
   return {
-    id: x.id, n: x.name, t: Math.floor(Date.parse(x.start_date) / 1000), tl: x.start_date_local, type: x.sport_type || x.type,
+    id: x.id_str || String(x.id), n: x.name, // id como texto: Strava pasa a ids de 64 bits (aviso jun-2027) t: Math.floor(Date.parse(x.start_date) / 1000), tl: x.start_date_local, type: x.sport_type || x.type,
     d: x.distance || 0, e: x.total_elevation_gain || 0, mt: x.moving_time || 0, et: x.elapsed_time || 0,
     poly: x.map && x.map.summary_polyline || '', ph: x.total_photo_count || 0, gear: x.gear_id || '',
   };
@@ -326,7 +326,7 @@ function cycleSheet() { setSheet($('#side').dataset.h === 'min' ? 'mid' : 'min')
 }
 map.on('click', () => { if (movil() && $('#side').dataset.h !== 'min') setSheet('min'); });
 function fitSel() {
-  const ids = Object.keys(S.sel).map(Number).filter(id => S.byId.has(id));
+  const ids = Object.keys(S.sel).filter(id => S.byId.has(id));
   if (!ids.length) return toast('Aún no has elegido rutas: ve a «☆ Elegir rutas».');
   let b = null; for (const id of ids) { const x = bbox(S.byId.get(id)); if (x) b = b ? b.extend(x) : L.latLngBounds(x.getSouthWest(), x.getNorthEast()); }
   if (b) fitTo(b, 30);
@@ -337,7 +337,7 @@ legend.onAdd = () => L.DomUtil.create('div', 'legend');
 legend.addTo(map);
 function drawLegend() {
   const el = legend.getContainer();
-  const used = Object.keys(S.sel).map(id => S.byId.get(+id)).filter(Boolean);
+  const used = Object.keys(S.sel).map(id => S.byId.get(id)).filter(Boolean);
   if (!used.length) { el.style.display = 'none'; return; }
   const items = new Map();
   for (const a of used) {
@@ -395,7 +395,7 @@ function photoPos(a, p) {
   return { ll: g[Math.round(f * (g.length - 1))], approx: true };
 }
 function allPhotos() {
-  const ids = new Set(Object.keys(S.sel).map(Number)); if (S.detail) ids.add(S.detail);
+  const ids = new Set(Object.keys(S.sel)); if (S.detail) ids.add(S.detail);
   const out = [];
   for (const id of ids) {
     const a = S.byId.get(id); if (!a || !S.photos[id]) continue;
@@ -431,7 +431,7 @@ map.on('zoomend', drawPhotos);
 
 // ---------- barra lateral ----------
 function drawStats() {
-  const sel = Object.keys(S.sel).map(id => S.byId.get(+id)).filter(Boolean);
+  const sel = Object.keys(S.sel).map(id => S.byId.get(id)).filter(Boolean);
   const km = sel.reduce((s, a) => s + a.d, 0), m = sel.reduce((s, a) => s + a.e, 0);
   const fotos = sel.reduce((s, a) => s + (S.photos[a.id]?.length ?? a.ph), 0);
   $('#stats').textContent = sel.length ? `${sel.length} rutas · ${fmtKm(km)} · ${fmtM(m)} · ${fotos} fotos` : 'Elige qué rutas quieres en tu mapa';
@@ -465,7 +465,7 @@ function render() {
   if (S.settings || !S.auth) return body.innerHTML = settingsHtml();
   if (S.detail) return body.innerHTML = detailHtml(S.byId.get(S.detail)), bindPerfil();
   if (S.tab === 'mapa') {
-    const sel = Object.keys(S.sel).map(id => S.byId.get(+id)).filter(Boolean).sort((a, b) => b.t - a.t);
+    const sel = Object.keys(S.sel).map(id => S.byId.get(id)).filter(Boolean).sort((a, b) => b.t - a.t);
     if (!sel.length) return body.innerHTML = `<div class="card"><h2>Tu mapa está vacío</h2>
       <p>Ve a <b>☆ Elegir rutas</b> y marca con la estrella las salidas que quieras ver aquí. En el mapa salen en gris todas tus salidas para que las encuentres por la zona; también puedes buscarlas por nombre, año o bici.</p>
       <p class="muted">De las rutas que elijas se bajan el track completo y las fotos que subiste a Strava.</p>
@@ -503,9 +503,9 @@ function render() {
 
 $('#body').addEventListener('click', e => {
   const st = e.target.closest('[data-star]');
-  if (st) { e.stopPropagation(); return toggleSel(+st.dataset.star); }
+  if (st) { e.stopPropagation(); return toggleSel(st.dataset.star); }
   const row = e.target.closest('.row[data-id]');
-  if (row) openDetail(+row.dataset.id, true);
+  if (row) openDetail(row.dataset.id, true);
 });
 
 function toggleSel(id) {
@@ -539,14 +539,14 @@ function detailHtml(a) {
       <span class="chip" style="border-color:${tipoDe(a)[1]}">${tipoDe(a)[0]}</span>${S.gears[a.gear] ? `<span class="chip">🚲 ${esc(S.gears[a.gear])}</span>` : ''}
     </div>
     <div class="actions">
-      <button class="${on ? '' : 'pri'}" onclick="toggleSel(${a.id})">${on ? '★ Quitar de mi mapa' : '☆ Añadir a mi mapa'}</button>
+      <button class="${on ? '' : 'pri'}" onclick="toggleSel('${a.id}')">${on ? '★ Quitar de mi mapa' : '☆ Añadir a mi mapa'}</button>
       <a class="btn" href="https://www.strava.com/activities/${a.id}" target="_blank">Ver en Strava ↗</a>
-      ${st ? `<button onclick="gpx(${a.id})">⬇ GPX</button>` : ''}
+      ${st ? `<button onclick="gpx('${a.id}')">⬇ GPX</button>` : ''}
     </div>
     ${st && st.alt.some(x => x != null) ? `<svg id="perfil"></svg>` : ''}
     ${on ? `<label class="muted" style="display:block;margin:10px 0 3px;font-size:13px">Mi nota</label><textarea id="nota" placeholder="Con quién fuiste, qué tal el terreno, anécdotas…">${esc(S.sel[a.id].note)}</textarea>` : ''}
     <div style="display:flex;align-items:center;margin-top:12px"><b style="flex:1">Fotos${fotos && fotos.length ? ` (${fotos.length})` : ''}</b>
-      <button class="ico" title="Volver a leer las fotos de Strava" onclick="recargarFotos(${a.id})" style="font-size:15px">↻</button></div>
+      <button class="ico" title="Volver a leer las fotos de Strava" onclick="recargarFotos('${a.id}')" style="font-size:15px">↻</button></div>
     ${grid}`;
 }
 async function recargarFotos(id) {
@@ -691,7 +691,7 @@ async function mezclarSel(sel) {
     if (!S.sel[id]) n++;
     const cur = S.sel[id] || {};
     S.sel[id] = Object.assign(cur, v, { note: v.note || cur.note || '' });
-    encolar(+id);
+    encolar(id);
   }
   await saveSel(); toast(n ? `${n} rutas añadidas a tu mapa.` : 'Ya tenías todas esas rutas.'); drawRoutes(); render();
 }
@@ -725,6 +725,7 @@ async function importarEnlace() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
   S.auth = await idb.get('auth') || null;
   S.acts = await idb.get('acts') || [];
+  for (const a of S.acts) a.id = String(a.id); // las guardadas antes eran números
   S.byId = new Map(S.acts.map(a => [a.id, a]));
   S.gears = await idb.get('gears') || {};
   S.sel = await idb.get('sel') || {};
@@ -737,10 +738,10 @@ async function importarEnlace() {
   let nuevo = false;
   try { nuevo = await stravaCallback(); } catch (e) { toast('Error conectando con Strava: ' + e.message, 8000); }
   render(); drawRoutes(); drawPhotos();
-  if (!cfg.view && Object.keys(S.sel).some(id => S.byId.has(+id))) fitSel();
+  if (!cfg.view && Object.keys(S.sel).some(id => S.byId.has(id))) fitSel();
   if (S.auth && (nuevo || !S.acts.length || Date.now() - cfg.lastSync > 6 * 3600e3)) {
     await syncActs();
     if (nuevo && !Object.keys(S.sel).length) setTab('elegir');
   } else setStatus(S.auth ? `${S.acts.length} salidas con GPS en Strava · ${Object.keys(S.sel).length} en tu mapa` : '');
-  Object.keys(S.sel).forEach(id => encolar(+id));
+  Object.keys(S.sel).forEach(id => encolar(id));
 })();
