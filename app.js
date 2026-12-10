@@ -159,7 +159,8 @@ const limitMsg = () => `Strava limita las peticiones: sigo a las ${new Date(limi
 
 function compact(x) {
   return {
-    id: x.id_str || String(x.id), n: x.name, // id como texto: Strava pasa a ids de 64 bits (aviso jun-2027) t: Math.floor(Date.parse(x.start_date) / 1000), tl: x.start_date_local, type: x.sport_type || x.type,
+    // id como texto: Strava pasa a ids de 64 bits (aviso jun-2027)
+    id: x.id_str || String(x.id), n: x.name, t: Math.floor(Date.parse(x.start_date) / 1000), tl: x.start_date_local, type: x.sport_type || x.type,
     d: x.distance || 0, e: x.total_elevation_gain || 0, mt: x.moving_time || 0, et: x.elapsed_time || 0,
     poly: x.map && x.map.summary_polyline || '', ph: x.total_photo_count || 0, gear: x.gear_id || '',
   };
@@ -726,6 +727,10 @@ async function importarEnlace() {
   S.auth = await idb.get('auth') || null;
   S.acts = await idb.get('acts') || [];
   for (const a of S.acts) a.id = String(a.id); // las guardadas antes eran números
+  // Salidas guardadas sin fecha ni tipo (fallo de la v4): valores provisionales para que nada falle
+  // hasta que se vuelvan a leer de Strava, justo después
+  const rotas = S.acts.some(a => !a.t || !a.tl);
+  if (rotas) for (const a of S.acts) { a.tl ||= '2000-01-01T00:00:00Z'; a.t ||= 946684800; a.type ||= 'Ride'; }
   S.byId = new Map(S.acts.map(a => [a.id, a]));
   S.gears = await idb.get('gears') || {};
   S.sel = await idb.get('sel') || {};
@@ -739,8 +744,9 @@ async function importarEnlace() {
   try { nuevo = await stravaCallback(); } catch (e) { toast('Error conectando con Strava: ' + e.message, 8000); }
   render(); drawRoutes(); drawPhotos();
   if (!cfg.view && Object.keys(S.sel).some(id => S.byId.has(id))) fitSel();
-  if (S.auth && (nuevo || !S.acts.length || Date.now() - cfg.lastSync > 6 * 3600e3)) {
-    await syncActs();
+  // Las salidas rotas se vuelven a leer todas de Strava (sincronización completa)
+  if (S.auth && (rotas || nuevo || !S.acts.length || Date.now() - cfg.lastSync > 6 * 3600e3)) {
+    await syncActs(rotas);
     if (nuevo && !Object.keys(S.sel).length) setTab('elegir');
   } else setStatus(S.auth ? `${S.acts.length} salidas con GPS en Strava · ${Object.keys(S.sel).length} en tu mapa` : '');
   Object.keys(S.sel).forEach(id => encolar(id));
