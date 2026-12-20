@@ -42,11 +42,14 @@ const cfg = Object.assign({ clientId: '', clientSecret: '', base: 'topo', colorB
 const saveCfg = () => localStorage.setItem('mimapabtt.cfg', JSON.stringify(cfg));
 
 const S = {
-  auth: null, acts: [], byId: new Map(), gears: {}, sel: {}, streams: {}, photos: {},
+  auth: null, acts: [], byId: new Map(), gears: {}, sel: {}, bici: {}, streams: {}, photos: {},
   tab: 'mapa', detail: null, settings: false, loading: new Set(),
   f: { q: '', year: '', type: '', gear: '', photos: false, inView: false }, limit: 150,
 };
 const saveSel = () => idb.set('sel', S.sel);
+const esIcu = a => a.src === 'icu'; // salida leída de Intervals.icu (las demás son de Strava)
+const hayFuente = () => !!(S.auth || cfg.icuKey);
+const resumen = () => hayFuente() ? `${S.acts.length} salidas con GPS · ${Object.keys(S.sel).length} en tu mapa` : '';
 
 // ---------- tipos y colores ----------
 const TIPOS = {
@@ -172,8 +175,9 @@ async function syncActs(full) {
     setStatus('Leyendo tus salidas de Strava…');
     const me = await api('/athlete');
     if (me) { S.gears = Object.fromEntries((me.bikes || []).map(b => [b.id, b.name])); await idb.set('gears', S.gears); }
-    const map0 = new Map(full ? [] : S.acts.map(a => [a.id, a]));
-    const after = full || !S.acts.length ? 0 : Math.max(...S.acts.map(a => a.t)) - 7 * 86400; // repasa la última semana por si cambiaste nombres
+    const deStrava = S.acts.filter(a => !esIcu(a));
+    const map0 = new Map((full ? S.acts.filter(esIcu) : S.acts).map(a => [a.id, a]));
+    const after = full || !deStrava.length ? 0 : Math.max(...deStrava.map(a => a.t)) - 7 * 86400; // repasa la última semana por si cambiaste nombres
     let page = 1, nuevas = 0;
     for (;;) {
       const arr = await api(`/athlete/activities?per_page=200&page=${page}&after=${after}`) || [];
@@ -188,14 +192,114 @@ async function syncActs(full) {
       if (arr.length < 200) break;
       page++;
     }
-    S.acts = [...map0.values()].sort((a, b) => b.t - a.t);
-    S.byId = new Map(S.acts.map(a => [a.id, a]));
-    await idb.set('acts', S.acts);
+    await ponerActs([...map0.values()]);
     cfg.lastSync = Date.now(); saveCfg();
     setStatus(`${S.acts.length} salidas con GPS en Strava` + (nuevas && S.acts.length !== nuevas ? ` · ${nuevas} nuevas` : ''));
     render(); drawRoutes();
   } catch (e) { setStatus(e.message); }
   finally { syncActs.busy = false; }
+}
+
+// Ordena y guarda las salidas. Si una está en los dos sitios se queda la de Strava (trae las fotos)
+// y hereda la estrella y la nota de la de Intervals.icu
+async function ponerActs(list) {
+  const st = list.filter(a => !esIcu(a)), nuevasSel = [];
+  const out = list.filter(a => {
+    const d = esIcu(a) && st.find(s => Math.abs(s.t - a.t) < 300);
+    if (!d) return true;
+    if (S.sel[a.id]) { S.sel[d.id] ||= S.sel[a.id]; delete S.sel[a.id]; nuevasSel.push(d.id); }
+    if (S.detail === a.id) S.detail = d.id;
+    return false;
+  });
+  S.acts = out.sort((a, b) => b.t - a.t);
+  S.byId = new Map(S.acts.map(a => [a.id, a]));
+  await idb.set('acts', S.acts.map(({ _g, _b, ...a }) => a)); // sin lo calculado para pintar
+  if (nuevasSel.length) { await saveSel(); nuevasSel.forEach(encolar); }
+}
+
+// ---------- Intervals.icu (gratis: el Karoo manda allí las salidas) ----------
+const ICU_E = new Set(['EBikeRide', 'EMountainBikeRide']);
+async function icuApi(path, key = cfg.icuKey) {
+  const r = await fetch('https://intervals.icu/api/v1' + path, { headers: { Authorization: 'Basic ' + btoa('API_KEY:' + key) } });
+  if (r.status === 401 || r.status === 403) throw new Error('Intervals.icu no acepta la clave. Revísala en ⚙️.');
+  if (r.status === 429) throw new Error('Intervals.icu: demasiadas peticiones, prueba en 15 minutos.');
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('Intervals.icu respondió ' + r.status);
+  return r.json();
+}
+const dia = t => new Date(t * 1000).toISOString().slice(0, 10);
+const icuLista = (desde, key) => icuApi(`/athlete/0/activities?oldest=${dia(desde)}&newest=${dia(Date.now() / 1000 + 86400)}&fields=id,name,type,source,start_date,start_date_local,distance,total_elevation_gain,moving_time,elapsed_time,stream_types`, key);
+// Al revés que decode(): de puntos a texto compacto, quitando los que están muy juntos
+function encode(g) {
+  let out = '', pl = 0, pg = 0, last = null;
+  const num = v => { v = v < 0 ? ~(v << 1) : v << 1; let s = ''; while (v >= 32) { s += String.fromCharCode((32 | (v & 31)) + 63); v >>= 5; } return s + String.fromCharCode(v + 63); };
+  g.forEach((p, i) => {
+    if (last && i < g.length - 1 && distM(last, p) < 25) return;
+    last = p; const la = Math.round(p[0] * 1e5), lo = Math.round(p[1] * 1e5);
+    out += num(la - pl) + num(lo - pg); pl = la; pg = lo;
+  });
+  return out;
+}
+// El Karoo no dice con qué bici fue: cuenta como eBike salvo que la cambies en la ficha de la salida
+function aplicarBici(a) {
+  const e = S.bici[a.id] ?? true;
+  a.type = e ? (ICU_E.has(a.tipo0) ? a.tipo0 : 'EMountainBikeRide') : (ICU_E.has(a.tipo0) ? 'MountainBikeRide' : a.tipo0);
+  a.gear = S.acts.find(x => !esIcu(x) && x.gear && ICU_E.has(x.type) === e)?.gear || ''; // la última bici de ese tipo en Strava
+  return a;
+}
+async function cambiarBici(id) {
+  const a = S.byId.get(id); S.bici[id] = !ICU_E.has(a.type); await idb.set('bici', S.bici);
+  aplicarBici(a); await ponerActs(S.acts); render(); drawRoutes();
+}
+async function syncIcu() {
+  if (!cfg.icuKey || syncIcu.busy) return;
+  syncIcu.busy = true;
+  try {
+    setStatus('Leyendo tus salidas de Intervals.icu…');
+    const mias = S.acts.filter(esIcu), strava = S.acts.filter(a => !esIcu(a));
+    const arr = await icuLista(mias.length ? Math.max(...mias.map(a => a.t)) - 14 * 86400 : cfg.icuDesde) || [];
+    const map0 = new Map(S.acts.map(a => [a.id, a])); let nuevas = 0, cerradas = 0;
+    for (const x of arr) {
+      if (x.source === 'STRAVA' || !x.type) { cerradas++; continue; } // Strava no deja leerlas por aquí
+      if (!RIDES.has(x.type)) continue;
+      const t = Math.floor(Date.parse(x.start_date || x.start_date_local) / 1000), id = String(x.id), prev = S.byId.get(id);
+      if (!t || strava.some(s => Math.abs(s.t - t) < 300)) continue;
+      const a = { id, src: 'icu', n: x.name || 'Salida', t, tl: x.start_date_local || new Date(t * 1000).toISOString(), tipo0: x.type,
+        d: x.distance || 0, e: x.total_elevation_gain || 0, mt: x.moving_time || 0, et: x.elapsed_time || 0, ph: 0, poly: prev?.poly || '' };
+      if (!a.poly) {
+        if (x.stream_types && !x.stream_types.includes('latlng')) continue; // rodillo o sin GPS
+        const m = await icuApi(`/activity/${id}/map`), g = (m?.latlngs || []).filter(p => p && p[0] != null && p[1] != null);
+        if (g.length < 2) continue;
+        a.poly = encode(g); nuevas++; await sleep(150);
+      }
+      map0.set(id, aplicarBici(a));
+    }
+    await ponerActs([...map0.values()]);
+    cfg.icuSync = Date.now(); saveCfg();
+    setStatus(resumen() + (nuevas ? ` · ${nuevas} nuevas` : ''));
+    if (cerradas && !nuevas && !mias.length) toast('Hay salidas que llegaron a Intervals.icu desde Strava y no se pueden leer: conecta allí el Karoo y quita Strava.', 9000);
+    render(); drawRoutes();
+  } catch (e) { setStatus(e.message); }
+  finally { syncIcu.busy = false; }
+}
+async function icuConectar() {
+  const key = $('#cfgIcu').value.trim(); if (!key) return toast('Pega la API key de Intervals.icu.');
+  try { await icuLista(Date.now() / 1000 - 7 * 86400, key); } catch (e) { return toast(e.message, 7000); }
+  cfg.icuKey = key; cfg.icuDesde ||= Math.floor(Date.now() / 1000) - 45 * 86400; saveCfg();
+  S.settings = false; setTab('elegir'); await syncIcu();
+}
+function icuDesconectar() {
+  if (!confirm('¿Desconectar Intervals.icu? Las salidas que ya tienes se conservan.')) return;
+  cfg.icuKey = ''; saveCfg(); render();
+}
+const buscarNuevas = async () => { await syncActs(); await syncIcu(); };
+// Intervals.icu da una lista de series; aquí se dejan con la forma de las de Strava, sin los puntos sin GPS
+function seriesIcu(arr) {
+  const s = k => arr?.find(x => x.type === k), g = s('latlng'); if (!g?.data?.length) return null;
+  const pares = Array.isArray(g.data.find(v => v != null)) ? g.data : g.data.map((la, i) => [la, g.data2?.[i]]);
+  const ok = pares.map((p, i) => p && p[0] != null && p[1] != null ? i : -1).filter(i => i >= 0);
+  const de = x => ({ data: x?.data ? ok.map(i => x.data[i]) : [] });
+  return { latlng: { data: ok.map(i => pares[i]) }, time: de(s('time')), altitude: de(s('altitude') || s('fixed_altitude')), distance: de(s('distance')) };
 }
 
 // Detalle de una salida: track completo (con hora y altitud) y fotos
@@ -215,6 +319,13 @@ async function loadDetail(id, fotosOtraVez) {
   const a = S.byId.get(id); if (!a || S.loading.has(id)) return;
   S.loading.add(id);
   try {
+    if (esIcu(a)) {
+      if (!S.streams[id]) {
+        const st = seriesIcu(await icuApi(`/activity/${id}/streams.json?types=latlng,time,altitude,fixed_altitude,distance`));
+        if (st) { S.streams[id] = decimate(st); await idb.set('st/' + id, S.streams[id]); }
+      }
+      S.photos[id] = []; return await idb.set('ph/' + id, []);
+    }
     if (!S.streams[id]) {
       const st = await api(`/activities/${id}/streams?keys=latlng,time,altitude,distance&key_by_type=true`);
       if (st && st.latlng) { S.streams[id] = decimate(st); await idb.set('st/' + id, S.streams[id]); }
@@ -237,9 +348,32 @@ async function loadDetail(id, fotosOtraVez) {
   } finally { S.loading.delete(id); }
 }
 
+// Copias de las fotos: Strava solo da enlaces, así que en el PC el servidor local las guarda en la carpeta fotos
+const enPC = location.hostname === 'localhost';
+const copiaDe = u => 'fotos/' + new URL(u).pathname.replace(/^\/+|\/+$/g, '').replace(/\//g, '_');
+async function guardarFotos() {
+  if (guardarFotos.on) return; guardarFotos.on = true;
+  const urls = [...new Set(Object.values(S.photos).flat().flatMap(p => [p.big, p.th]).filter(u => /^https:/.test(u)))];
+  let i = 0, mal = 0;
+  const uno = async () => {
+    while (i < urls.length) {
+      const u = urls[i++]; setStatus(`Guardando copias de las fotos… ${i} de ${urls.length}`);
+      try { const r = await fetch('guardar-foto', { method: 'POST', body: u }); if (!r.ok) mal++; } catch { mal++; }
+    }
+  };
+  await Promise.all([uno(), uno(), uno()]);
+  guardarFotos.on = false; setStatus(resumen());
+  toast(mal ? `${urls.length - mal} imágenes guardadas; ${mal} no se pudieron guardar.` : `✅ ${urls.length} imágenes guardadas en este PC.`, 9000);
+}
+// Si un enlace de Strava ya no funciona, se usa la copia
+if (enPC) document.addEventListener('error', e => {
+  const im = e.target; if (im.tagName !== 'IMG' || im.dataset.copia || !/cloudfront\.net|mux\.com/.test(im.src)) return;
+  im.dataset.copia = 1; im.src = copiaDe(im.src);
+}, true);
+
 // Cola en segundo plano: baja detalle y fotos de las rutas elegidas sin pasarse del límite de Strava
 const cola = [];
-function encolar(id) { if (S.auth && S.byId.has(id) && !cola.includes(id) && (!S.streams[id] || !S.photos[id])) { cola.push(id); procesarCola(); } }
+function encolar(id) { const a = S.byId.get(id); if (a && (esIcu(a) ? cfg.icuKey : S.auth) && !cola.includes(id) && (!S.streams[id] || !S.photos[id])) { cola.push(id); procesarCola(); } }
 async function procesarCola() {
   if (procesarCola.on) return; procesarCola.on = true;
   while (cola.length) {
@@ -252,7 +386,7 @@ async function procesarCola() {
     await sleep(1200);
   }
   procesarCola.on = false;
-  setStatus(`${S.acts.length} salidas con GPS en Strava · ${Object.keys(S.sel).length} en tu mapa`);
+  setStatus(resumen());
 }
 function refresh(id) { drawRoutes(); drawPhotos(); if (!id || S.detail === id || S.tab === 'mapa') render(); }
 
@@ -463,7 +597,7 @@ function render() {
   $('#tabElegir').classList.toggle('on', S.tab === 'elegir' && !S.settings);
   drawStats();
   const body = $('#body');
-  if (S.settings || !S.auth) return body.innerHTML = settingsHtml();
+  if (S.settings || !hayFuente()) return body.innerHTML = settingsHtml();
   if (S.detail) return body.innerHTML = detailHtml(S.byId.get(S.detail)), bindPerfil();
   if (S.tab === 'mapa') {
     const sel = Object.keys(S.sel).map(id => S.byId.get(id)).filter(Boolean).sort((a, b) => b.t - a.t);
@@ -531,7 +665,7 @@ function closeDetail() { S.detail = null; if (cursor) { cursor.remove(); cursor 
 function detailHtml(a) {
   const on = !!S.sel[a.id], fotos = S.photos[a.id], st = S.streams[a.id], cargando = S.loading.has(a.id);
   const grid = fotos ? (fotos.length ? `<div class="grid">${fotos.map((p, i) => `<div><img src="${esc(p.th)}" loading="lazy" referrerpolicy="no-referrer" data-ph="${i}" title="${esc(p.cap)}">${p.vid ? '<i>▶</i>' : p.ll ? '' : '<i title="Situada en el track por la hora">⌚</i>'}</div>`).join('')}</div>`
-    : '<p class="muted">Sin fotos en Strava.</p>') : `<p class="muted">${cargando ? 'Cargando fotos…' : 'Fotos pendientes de cargar.'}</p>`;
+    : `<p class="muted">${esIcu(a) ? 'Intervals.icu no guarda fotos.' : 'Sin fotos en Strava.'}</p>`) : `<p class="muted">${cargando ? 'Cargando fotos…' : 'Fotos pendientes de cargar.'}</p>`;
   return `<div class="actions" style="margin-top:0"><button onclick="closeDetail()">‹ Volver</button></div>
     <h2>${esc(a.n)}</h2>
     <div class="muted">${fmtFecha(a, true).replace(/^./, c => c.toUpperCase())} ·${localDate(a).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}</div>
@@ -541,13 +675,14 @@ function detailHtml(a) {
     </div>
     <div class="actions">
       <button class="${on ? '' : 'pri'}" onclick="toggleSel('${a.id}')">${on ? '★ Quitar de mi mapa' : '☆ Añadir a mi mapa'}</button>
-      <a class="btn" href="https://www.strava.com/activities/${a.id}" target="_blank">Ver en Strava ↗</a>
+      ${esIcu(a) ? `<a class="btn" href="https://intervals.icu/activities/${a.id}" target="_blank">Ver en Intervals.icu ↗</a>
+      <button onclick="cambiarBici('${a.id}')">🚲 ${ICU_E.has(a.type) ? 'Fue con la muscular' : 'Fue con la eBike'}</button>` : `<a class="btn" href="https://www.strava.com/activities/${a.id}" target="_blank">Ver en Strava ↗</a>`}
       ${st ? `<button onclick="gpx('${a.id}')">⬇ GPX</button>` : ''}
     </div>
     ${st && st.alt.some(x => x != null) ? `<svg id="perfil"></svg>` : ''}
     ${on ? `<label class="muted" style="display:block;margin:10px 0 3px;font-size:13px">Mi nota</label><textarea id="nota" placeholder="Con quién fuiste, qué tal el terreno, anécdotas…">${esc(S.sel[a.id].note)}</textarea>` : ''}
     <div style="display:flex;align-items:center;margin-top:12px"><b style="flex:1">Fotos${fotos && fotos.length ? ` (${fotos.length})` : ''}</b>
-      <button class="ico" title="Volver a leer las fotos de Strava" onclick="recargarFotos('${a.id}')" style="font-size:15px">↻</button></div>
+      ${esIcu(a) ? '' : `<button class="ico" title="Volver a leer las fotos de Strava" onclick="recargarFotos('${a.id}')" style="font-size:15px">↻</button>`}</div>
     ${grid}`;
 }
 async function recargarFotos(id) {
@@ -634,12 +769,12 @@ document.addEventListener('keydown', e => {
 });
 
 // ---------- ajustes ----------
-function openSettings() { S.settings = !S.settings || !S.auth; if (S.detail) closeDetail(); render(); }
+function openSettings() { S.settings = !S.settings || !hayFuente(); if (S.detail) closeDetail(); render(); }
 function settingsHtml() {
   const opt = (v, t) => `<option value="${v}"${cfg.colorBy === v ? ' selected' : ''}>${t}</option>`;
   const conectado = S.auth ? `<p>✅ Conectado${S.auth.athlete ? ' como <b>' + esc(S.auth.athlete) + '</b>' : ''}.</p>
-      <p class="muted">${S.acts.length} salidas con GPS${cfg.lastSync ? ' · leído ' + new Date(cfg.lastSync).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : ''}.</p>
-      <div class="actions"><button onclick="syncActs()">↻ Buscar salidas nuevas</button><button onclick="syncActs(true)">Releer todas</button>
+      <p class="muted">${S.acts.filter(a => !esIcu(a)).length} salidas con GPS${cfg.lastSync ? ' · leído ' + new Date(cfg.lastSync).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : ''}.</p>
+      <div class="actions"><button onclick="buscarNuevas()">↻ Buscar salidas nuevas</button><button onclick="syncActs(true)">Releer todas</button>
       <button onclick="desconectar()">Desconectar</button></div>` : cfg.clientId && cfg.clientSecret ? `
       <p>Tu aplicación de Strava ya está configurada${Object.keys(S.sel).length ? ` y tienes <b>${Object.keys(S.sel).length} rutas</b> esperando` : ''}. Solo falta dar permiso:</p>
       <div class="actions"><button class="strava" onclick="stravaConnect()">Conectar con Strava</button>
@@ -654,15 +789,28 @@ function settingsHtml() {
       <label>Client Secret</label><input type="password" id="cfgSecret" value="${esc(cfg.clientSecret)}">
       <div class="actions"><button class="strava" onclick="stravaConnect()">Conectar con Strava</button></div>
       <p class="muted" style="font-size:12px">Los datos se quedan en este aparato; solo se habla con Strava.</p>`;
-  return `${S.auth ? '<div class="actions" style="margin-top:0"><button onclick="openSettings()">‹ Volver</button></div>' : ''}
+  const icu = cfg.icuKey ? `<p>✅ Conectado.</p>
+      <p class="muted">${S.acts.filter(esIcu).length} salidas${cfg.icuSync ? ' · leído ' + new Date(cfg.icuSync).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : ''}. Las nuevas cuentan como eBike; se cambia en la ficha de cada salida.</p>
+      <div class="actions"><button onclick="buscarNuevas()">↻ Buscar salidas nuevas</button><button onclick="icuDesconectar()">Desconectar</button></div>` : `
+      <p>Para seguir recibiendo salidas sin pagar Strava. El Karoo las manda a Intervals.icu y esta app las lee de allí (sin fotos).</p>
+      <ol><li>Entra en <a href="https://intervals.icu/settings" target="_blank" style="color:var(--acc)">intervals.icu/settings</a> y baja hasta <b>Developer Settings</b>.</li>
+      <li>Crea la <b>API key</b> y cópiala aquí.</li></ol>
+      <label>API key</label><input type="password" id="cfgIcu" autocomplete="off">
+      <div class="actions"><button class="pri" onclick="icuConectar()">Conectar con Intervals.icu</button></div>
+      <p class="muted" style="font-size:12px">La clave se queda en este aparato.</p>`;
+  return `${hayFuente() ? '<div class="actions" style="margin-top:0"><button onclick="openSettings()">‹ Volver</button></div>' : ''}
+    <div class="card"><h2>Intervals.icu (gratis)</h2>${icu}</div>
     <div class="card"><h2>Strava</h2>${conectado}</div>
-    ${S.auth ? `<div class="card"><h2>Mapa</h2>
+    ${hayFuente() ? `<div class="card"><h2>Mapa</h2>
       <label>Color de las rutas</label>
       <select onchange="cfg.colorBy=this.value;saveCfg();drawRoutes()">${opt('tipo', 'Por tipo (BTT, eBike…)')}${opt('año', 'Por año')}${opt('bici', 'Por bici')}</select>
       <p class="muted" style="font-size:13px">Las fotos con borde discontinuo no tenían GPS: se colocan en el punto del track donde estabas a la hora en que las hiciste.</p></div>
     ${Object.keys(S.sel).length ? `<div class="card"><h2>📱 Pasar al móvil</h2>
       <p class="muted" style="font-size:13px">Crea un enlace con tus rutas elegidas, tus notas y la clave de tu aplicación de Strava. Mándatelo (WhatsApp, correo…) y ábrelo en el móvil: solo tendrás que pulsar «Conectar con Strava». Envíatelo solo a ti.</p>
       <div class="actions"><button class="pri" onclick="enlaceMovil()">🔗 Crear enlace</button></div></div>` : ''}
+    ${enPC ? `<div class="card"><h2>📷 Copia de las fotos</h2>
+      <p class="muted" style="font-size:13px">Guarda en este PC las fotos de tus rutas elegidas, por si algún día dejan de funcionar los enlaces de Strava.</p>
+      <div class="actions"><button onclick="guardarFotos()">⬇ Guardar las fotos</button></div></div>` : ''}
     <div class="card"><h2>Copia de seguridad</h2>
       <p class="muted" style="font-size:13px">Guarda qué rutas has elegido y tus notas (las fotos y tracks se vuelven a bajar de Strava).</p>
       <div class="actions"><button onclick="exportar()">⬇ Exportar</button><button onclick="$('#imp').click()">⬆ Importar</button>
@@ -726,7 +874,7 @@ async function importarEnlace() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
   S.auth = await idb.get('auth') || null;
   S.acts = await idb.get('acts') || [];
-  for (const a of S.acts) a.id = String(a.id); // las guardadas antes eran números
+  for (const a of S.acts) { a.id = String(a.id); delete a._b; delete a._g; } // las guardadas antes eran números
   // Salidas guardadas sin fecha ni tipo (fallo de la v4): valores provisionales para que nada falle
   // hasta que se vuelvan a leer de Strava, justo después
   const rotas = S.acts.some(a => !a.t || !a.tl);
@@ -734,6 +882,7 @@ async function importarEnlace() {
   S.byId = new Map(S.acts.map(a => [a.id, a]));
   S.gears = await idb.get('gears') || {};
   S.sel = await idb.get('sel') || {};
+  S.bici = await idb.get('bici') || {};
   for (const id of Object.keys(S.sel)) {
     const [st, ph] = await Promise.all([idb.get('st/' + id), idb.get('ph/' + id)]);
     if (st) S.streams[id] = st; if (ph) S.photos[id] = ph;
@@ -748,6 +897,7 @@ async function importarEnlace() {
   if (S.auth && (rotas || nuevo || !S.acts.length || Date.now() - cfg.lastSync > 6 * 3600e3)) {
     await syncActs(rotas);
     if (nuevo && !Object.keys(S.sel).length) setTab('elegir');
-  } else setStatus(S.auth ? `${S.acts.length} salidas con GPS en Strava · ${Object.keys(S.sel).length} en tu mapa` : '');
+  } else setStatus(resumen());
+  if (cfg.icuKey && Date.now() - (cfg.icuSync || 0) > 15 * 60e3) await syncIcu();
   Object.keys(S.sel).forEach(id => encolar(id));
 })();
