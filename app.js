@@ -258,12 +258,12 @@ async function syncIcu() {
     setStatus('Leyendo tus salidas de Intervals.icu…');
     const mias = S.acts.filter(esIcu), strava = S.acts.filter(a => !esIcu(a));
     const arr = await icuLista(mias.length ? Math.max(...mias.map(a => a.t)) - 14 * 86400 : cfg.icuDesde) || [];
-    const map0 = new Map(S.acts.map(a => [a.id, a])); let nuevas = 0, cerradas = 0;
+    const map0 = new Map(S.acts.map(a => [a.id, a])); let nuevas = 0, cerradas = 0, repes = 0;
     for (const x of arr) {
       if (x.source === 'STRAVA' || !x.type) { cerradas++; continue; } // Strava no deja leerlas por aquí
       if (!RIDES.has(x.type)) continue;
       const t = Math.floor(Date.parse(x.start_date || x.start_date_local) / 1000), id = String(x.id), prev = S.byId.get(id);
-      if (!t || strava.some(s => Math.abs(s.t - t) < 300)) continue;
+      if (!t) continue; if (strava.some(s => Math.abs(s.t - t) < 300)) { repes++; continue; }
       const a = { id, src: 'icu', n: x.name || 'Salida', t, tl: x.start_date_local || new Date(t * 1000).toISOString(), tipo0: x.type,
         d: x.distance || 0, e: x.total_elevation_gain || 0, mt: x.moving_time || 0, et: x.elapsed_time || 0, ph: 0, poly: prev?.poly || '' };
       if (!a.poly) {
@@ -275,7 +275,7 @@ async function syncIcu() {
       map0.set(id, aplicarBici(a));
     }
     await ponerActs([...map0.values()]);
-    cfg.icuSync = Date.now(); saveCfg();
+    cfg.icuSync = Date.now(); cfg.icuInfo = { repes, cerradas }; saveCfg();
     setStatus(resumen() + (nuevas ? ` · ${nuevas} nuevas` : ''));
     if (cerradas && !nuevas && !mias.length) toast('Hay salidas que llegaron a Intervals.icu desde Strava y no se pueden leer: conecta allí el Karoo y quita Strava.', 9000);
     render(); drawRoutes();
@@ -790,7 +790,7 @@ function settingsHtml() {
       <div class="actions"><button class="strava" onclick="stravaConnect()">Conectar con Strava</button></div>
       <p class="muted" style="font-size:12px">Los datos se quedan en este aparato; solo se habla con Strava.</p>`;
   const icu = cfg.icuKey ? `<p>✅ Conectado.</p>
-      <p class="muted">${S.acts.filter(esIcu).length} salidas${cfg.icuSync ? ' · leído ' + new Date(cfg.icuSync).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : ''}. Las nuevas cuentan como eBike; se cambia en la ficha de cada salida.</p>
+      <p class="muted">${S.acts.filter(esIcu).length} salidas nuevas${cfg.icuInfo?.repes ? ` · ${cfg.icuInfo.repes} leídas que ya estaban en Strava` : ''}${cfg.icuInfo?.cerradas ? ` · ${cfg.icuInfo.cerradas} que no se pueden leer porque llegaron desde Strava` : ''}${cfg.icuSync ? ' · leído ' + new Date(cfg.icuSync).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : ''}. Las nuevas cuentan como eBike; se cambia en la ficha de cada salida.</p>
       <div class="actions"><button onclick="buscarNuevas()">↻ Buscar salidas nuevas</button><button onclick="icuDesconectar()">Desconectar</button></div>` : `
       <p>Para seguir recibiendo salidas sin pagar Strava. El Karoo las manda a Intervals.icu y esta app las lee de allí (sin fotos).</p>
       <ol><li>Entra en <a href="https://intervals.icu/settings" target="_blank" style="color:var(--acc)">intervals.icu/settings</a> y baja hasta <b>Developer Settings</b>.</li>
